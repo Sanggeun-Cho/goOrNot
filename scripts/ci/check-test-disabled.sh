@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 테스트를 끄거나 지워서 CI 를 통과시키는 변경을 막는다. 사용법: check-test-disabled.sh <base commit>
-# 의도한 변경이면 PR 본문에 "ALLOW-TEST-DISABLE: 사유" 한 줄을 쓴다.
+# 의도한 변경이면 PR 본문에 "ALLOW-TEST-DISABLE: 사유" 한 줄을 줄 맨 앞부터 쓴다.
 set -euo pipefail
 
 BASE="$(git merge-base "$1" HEAD)"
@@ -45,7 +45,7 @@ fi
 
 echo "$problems"
 
-reason="$(grep -oE 'ALLOW-TEST-DISABLE: *[^[:space:]].*' <<< "${PR_BODY:-}" | head -n 1 || true)"
+reason="$(grep -oE '^ALLOW-TEST-DISABLE: *[^[:space:]].*' <<< "${PR_BODY:-}" | head -n 1 || true)"
 if [ -n "$reason" ]; then
   echo "::warning::예외로 통과합니다. $reason"
   exit 0
