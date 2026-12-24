@@ -3,6 +3,8 @@ name: CI
 on:
   pull_request:
     branches: [develop, main]
+    # edited: PR 대상을 main 으로 바꾸거나 본문에 예외 사유를 쓰면 다시 검사한다
+    types: [opened, synchronize, reopened, edited]
   push:
     branches: [develop, main]
   workflow_dispatch:
@@ -134,8 +136,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
+          # HEAD 는 GitHub 이 만든 병합 커밋이고 HEAD^1 이 대상 브랜치의 지금 상태다.
+          # PR 이 검사 스크립트를 고쳐 스스로 통과하지 못하도록 대상 브랜치의 것을 쓴다
+          CHECK="$RUNNER_TEMP/check-test-disabled.sh"
+          git show HEAD^1:scripts/ci/check-test-disabled.sh > "$CHECK" 2>/dev/null \
+            || cp scripts/ci/check-test-disabled.sh "$CHECK"
           # 본문을 고친 뒤 이 작업만 다시 실행해도 반영되도록 지금 값을 조회한다
           PR_BODY="$(gh pr view "$PR" --repo "$GITHUB_REPOSITORY" --json body -q .body)" \
-            bash scripts/ci/check-test-disabled.sh "$BASE_SHA"
+            bash "$CHECK" HEAD^1
