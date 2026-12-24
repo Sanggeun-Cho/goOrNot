@@ -61,3 +61,7 @@ src/main/resources/static/app/
 
 # 로컬 전용 구조 설명 문서 (아키텍처 시각화). 저장소에는 README.md 로 요약만 둔다
 /docs/architecture.html
+
+# 로컬 기록과 도구 설정. 공개 저장소에 올리지 않는다
+docs/ai/
+.impeccable/
