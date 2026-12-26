@@ -8,7 +8,7 @@ import org.springframework.stereotype.Component;
  * TourAPI 4.0 (한국관광공사 국문 관광정보 서비스) 접속 설정.
  *
  * security/ExternalProperties 와 동일하게 @Value 기반으로 application.yml 에서 주입받는다.
- * 인증키는 application.yml(gitignored)에만 두고 코드에 하드코딩하지 않는다.
+ * 인증키는 환경 변수(로컬은 .env)로만 받고 코드에 하드코딩하지 않는다.
  */
 @Getter
 @Component
