@@ -1,0 +1,35 @@
+# 테스트 전용 설정. 여기 있는 값은 전부 가짜다. 실제 비밀값을 넣지 않는다.
+#
+# 기본은 메모리 DB(H2)로 돌고, CI 에서는 TEST_DB_* 환경 변수로 MySQL 을 가리킨다.
+# ⚠ ddl-auto 가 create-drop 이라 연결한 DB 의 테이블을 지운다. TEST_DB_URL 에는 버려도 되는 DB 만 넣는다.
+spring:
+  datasource:
+    url: ${TEST_DB_URL:jdbc:h2:mem:galle;MODE=MySQL;DB_CLOSE_DELAY=-1}
+    username: ${TEST_DB_USERNAME:sa}
+    password: ${TEST_DB_PASSWORD:}
+    driver-class-name: ${TEST_DB_DRIVER:org.h2.Driver}
+  jpa:
+    hibernate:
+      ddl-auto: create-drop
+    show-sql: false
+
+mybatis:
+  mapper-locations: classpath:mapper/**/*.xml
+  configuration:
+    map-underscore-to-camel-case: true
+
+external:
+  jwt:
+    tokenSecretKey: dummy-secret-for-test-only-dummy-secret-for-test-only-dummy-secret-0000
+    tokenPrefix: Bearer
+    accessKey: Authorization
+    accessTokenExpirationTime: 1800000
+    refreshKey: Authorization-Refresh
+    refreshTokenExpirationTime: 1209600000
+  # 주소를 닫힌 로컬 포트로 둬서, 실수로 호출해도 외부 쿼터를 쓰지 않는다
+  tourapi:
+    service-key: dummy
+    base-url: http://127.0.0.1:1
+  kakao:
+    rest-api-key: dummy
+    local-base-url: http://127.0.0.1:1

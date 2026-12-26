@@ -9,6 +9,7 @@ import com.thc.goornotdev.exception.InvalidRequestException;
 import com.thc.goornotdev.service.PlaceService;
 import com.thc.goornotdev.service.ThrowSessionService;
 import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.RepeatedTest;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
@@ -316,6 +317,35 @@ class CardServiceImplTest {
 
         // 실패한 리롤이 카드 배치를 반쯤 바꿔놓고 나가면 안 된다
         assertThat(contentIds(deal())).isEqualTo(before);
+    }
+
+    // 무작위로 뽑으므로 한 번만 돌리면 버그가 있어도 절반은 운으로 통과한다
+    @RepeatedTest(20)
+    @DisplayName("리롤로 버린 카드는 같은 풀에서 다시 나오지 않는다")
+    void reroll_neverBringsBackDiscardedCard() {
+        // 후보 5장이면 처음 3장 + 리롤 2번으로 전부 한 번씩만 나와야 한다
+        givenConfirmedSessionWith(5);
+
+        List<String> seen = new ArrayList<>(contentIds(deal()));
+        seen.add(contentIds(reroll(0)).get(0));
+        seen.add(contentIds(reroll(1)).get(1));
+
+        assertThat(seen).hasSize(5).doesNotHaveDuplicates();
+    }
+
+    @Test
+    @DisplayName("안 보여준 후보가 바닥나면 남은 카드의 리롤도 꺼지고, 버린 카드로 바꿔주지 않는다")
+    void reroll_disabledWhenEveryCandidateShown() {
+        givenConfirmedSessionWith(4);
+
+        deal();
+        CardDto.SetResDto after = reroll(0);
+
+        assertThat(after.getCards()).noneMatch(CardDto.DetailResDto::isRerollable);
+        assertThatThrownBy(() -> reroll(1))
+                .isInstanceOf(InvalidRequestException.class)
+                .hasMessageContaining("더 보여줄 장소가 없습니다");
+        assertThat(contentIds(deal())).isEqualTo(contentIds(after));
     }
 
     /* ── 세션 검증 ───────────────────────────────────────── */
