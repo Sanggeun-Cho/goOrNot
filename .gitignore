@@ -36,9 +36,17 @@ out/
 ### VS Code ###
 .vscode/
 
-### Secrets — DB 접속정보/JWT 시크릿이 담기는 설정 파일은 커밋하지 않는다 ###
-application.yml
-application.properties
+### Secrets — 실제 값은 .env 에만 둔다 ###
+.env
+.env.*
+!.env.example
+application*.yml
+application*.yaml
+application*.properties
+# 비밀값 없이 ${이름} 만 담은 설정. scripts/ci/check-secret-files.sh 가 실제 값이 섞였는지 검사한다
+!/src/main/resources/application.yml
+# 가짜 값만 담은 테스트 설정
+!/src/test/resources/application-test.yml
 
 ### Frontend (Vite + React) ###
 frontend/node_modules/
