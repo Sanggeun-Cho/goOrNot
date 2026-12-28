@@ -323,7 +323,8 @@ erDiagram
 - 토큰은 `sessionStorage`에 둡니다. 저장 위치를 `token.js` 한 곳에 모아 두어, httpOnly 쿠키로 바꿀 때 이 파일만 고치면 됩니다.
 
 **비밀값**
-- `application.yml`과 `.env*.local`은 gitignore 대상이라 서버에만 있습니다.
+- 저장소의 `application.yml`에는 `${DB_PASSWORD}` 같은 이름만 있습니다. 실제 값은 로컬 `.env`(gitignore)와 서버의 환경 변수 파일에만 둡니다.
+- CI가 비밀 파일과 비밀값이 커밋됐는지 검사합니다.
 
 ---
 
@@ -358,16 +359,7 @@ frontend/src
 
 ### 준비
 - JDK 17, Node 20 이상, MySQL 8
-- `src/main/resources/application.yml`을 직접 만들어야 합니다(저장소에 없음). 필요한 키 이름은 다음과 같습니다.
-
-```yaml
-spring.datasource: url / username / password
-server.port: 8081
-external:
-  jwt: tokenSecretKey, tokenPrefix, accessKey, accessTokenExpirationTime, refreshKey, refreshTokenExpirationTime
-  tourapi: service-key (인코딩 키), base-url
-  kakao: rest-api-key, local-base-url
-```
+- `.env.example`을 복사해 프로젝트 루트에 `.env`를 만들고 값을 채웁니다. 앱은 프로젝트 루트에서 실행해야 이 파일을 읽습니다.
 
 - 지도를 쓰려면 `frontend/.env.local`에 `VITE_KAKAO_JS_KEY=<카카오 JS 키>`를 넣습니다.
 

@@ -8,7 +8,7 @@ import org.springframework.stereotype.Component;
  * 카카오 로컬 API 설정.
  *
  * security/ExternalProperties 와 같은 @Value 기반 패턴.
- * REST API 키는 application.yml(gitignored)에만 두고 코드에 하드코딩하지 않는다.
+ * REST API 키는 환경 변수(로컬은 .env)로만 받고 코드에 하드코딩하지 않는다.
  */
 @Getter
 @Component

@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# GitHub 배포 키로 접속하면 무엇을 요청하든 이 파일만 실행된다(authorized_keys 의 command=).
+# 허용할 명령은 galle-ctl 의 remote 가 고른다.
+set -f
+# shellcheck disable=SC2086  # 요청을 단어로 나눠 넘긴다
+exec sudo -n /usr/local/sbin/galle-ctl remote ${SSH_ORIGINAL_COMMAND:-}

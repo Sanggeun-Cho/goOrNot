@@ -263,6 +263,9 @@ public class CardServiceImpl implements CardService {
         /** 슬롯별 리롤 사용 여부 */
         private final boolean[] rerolled;
 
+        /** 후보별로 한 번이라도 보여줬는지. 리롤로 버린 카드가 다시 나오지 않게 한다 (이슈 #3) */
+        private final boolean[] shown;
+
         private CardPool(List<PlaceDto.DetailResDto> candidates, Integer totalCount) {
             this.candidates = List.copyOf(candidates);
             this.totalCount = totalCount;
@@ -272,6 +275,7 @@ public class CardServiceImpl implements CardService {
 
             this.dealt = new int[cardCount];
             this.rerolled = new boolean[cardCount];
+            this.shown = new boolean[this.candidates.size()];
 
             List<Integer> order = new ArrayList<>();
 
@@ -284,7 +288,7 @@ public class CardServiceImpl implements CardService {
             Collections.shuffle(order, ThreadLocalRandom.current());
 
             for (int slot = 0; slot < cardCount; slot++) {
-                dealt[slot] = order.get(slot);
+                place(slot, order.get(slot));
             }
         }
 
@@ -313,26 +317,21 @@ public class CardServiceImpl implements CardService {
                 throw new InvalidRequestException("이 지역에서 더 보여줄 장소가 없습니다.");
             }
 
-            dealt[slot] = spare.get(ThreadLocalRandom.current().nextInt(spare.size()));
+            place(slot, spare.get(ThreadLocalRandom.current().nextInt(spare.size())));
             rerolled[slot] = true;
         }
 
-        /** 지금 깔려 있지 않은 후보들. 리롤로 같은 장소가 두 칸에 나오지 않게 한다 */
+        private void place(int slot, int index) {
+            dealt[slot] = index;
+            shown[index] = true;
+        }
+
+        /** 아직 한 번도 보여주지 않은 후보들. 깔린 카드도, 리롤로 버린 카드도 들어가지 않는다 */
         private List<Integer> spareIndexes() {
             List<Integer> spare = new ArrayList<>();
 
-            for (int index = 0; index < candidates.size(); index++) {
-                boolean onTable = false;
-
-                for (int dealtIndex : dealt) {
-                    if (dealtIndex == index) {
-                        onTable = true;
-
-                        break;
-                    }
-                }
-
-                if (!onTable) {
+            for (int index = 0; index < shown.length; index++) {
+                if (!shown[index]) {
                     spare.add(index);
                 }
             }
@@ -343,9 +342,8 @@ public class CardServiceImpl implements CardService {
         private synchronized List<CardDto.DetailResDto> snapshot() {
             List<CardDto.DetailResDto> cards = new ArrayList<>();
 
-            // 깔린 카드는 서로 다른 후보라, 여분이 있는지는 개수 비교만으로 알 수 있다.
             // 아직 안 쓴 리롤이라도 바꿀 후보가 없으면 눌리면 안 되므로 함께 따진다
-            boolean hasSpare = candidates.size() > dealt.length;
+            boolean hasSpare = !spareIndexes().isEmpty();
 
             for (int slot = 0; slot < dealt.length; slot++) {
                 cards.add(CardDto.DetailResDto.builder()

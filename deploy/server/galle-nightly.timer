@@ -1,0 +1,10 @@
+[Unit]
+Description=galle 새벽 작업을 매일 04:00 KST 에 실행
+
+[Timer]
+OnCalendar=*-*-* 04:00:00 Asia/Seoul
+# 04:00 에 서버가 꺼져 있었으면 그날은 건너뛴다. 낮에 켜졌을 때 뒤늦게 배포하지 않는다
+Persistent=false
+
+[Install]
+WantedBy=timers.target

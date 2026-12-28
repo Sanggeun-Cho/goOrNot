@@ -1,0 +1,12 @@
+[Unit]
+Description=galle 버전을 바꾸다 서버가 꺼졌으면 원래 버전으로 되돌리기
+After=docker.service mysql.service network-online.target
+Wants=network-online.target
+ConditionPathExists=/var/lib/galle/switching
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/galle-ctl recover
+
+[Install]
+WantedBy=multi-user.target
