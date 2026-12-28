@@ -85,16 +85,16 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-java@v6
-        with:
-          distribution: temurin
-          java-version: "17"
       - uses: actions/download-artifact@v8
         with:
           name: app-jar
           path: dist
-      - name: jar 를 실제로 띄워 화면과 API 응답 확인
-        run: bash scripts/ci/boot-check.sh dist/*-SNAPSHOT.jar
+      - name: Docker 이미지로 묶기
+        run: |
+          mkdir image && cp dist/*-SNAPSHOT.jar image/app.jar
+          docker build -t galle:ci -f deploy/Dockerfile image
+      - name: 이미지를 실제로 띄워 화면과 API 응답 확인
+        run: bash scripts/ci/boot-check.sh galle:ci
 
   secrets:
     name: secrets
