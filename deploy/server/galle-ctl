@@ -1,0 +1,465 @@
+#!/usr/bin/env bash
+# 갈래 말래 서버 운영 명령. root 로 실행한다: sudo galle-ctl <명령>
+# 04:00 예약 작업, GitHub 의 배포 버튼, 손으로 치는 명령이 모두 이 파일 하나를 쓴다.
+set -uo pipefail
+umask 077
+export LC_ALL=C.UTF-8 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+DB=goOrNotDev
+TEST_DB=galle_restore_test
+IMAGE=ghcr.io/sanggeun-cho/goornot
+YML=/opt/galle/application.yml
+ETC=/etc/galle
+ENV_FILE=$ETC/galle.env
+STATE=/var/lib/galle
+BACKUPS=/var/backups/galle
+BASE=http://127.0.0.1:8081
+HEALTH_SECONDS=150
+# 재심사 기간. 양 끝 날짜를 포함한다
+FREEZE_FROM=20270104
+FREEZE_TO=20270226
+
+log() { echo "[$(TZ=Asia/Seoul date '+%F %T')] $*"; }
+die() { log "중단: $*" >&2; exit 1; }
+
+# 슬랙 알림. 실패해도 본 작업은 계속한다. 주소가 프로세스 목록에 보이지 않게 표준 입력으로 넘긴다
+notify() {
+  log "$*"
+  local url="" text
+  [ -r "$ETC/slack-webhook" ] && url="$(tr -d '[:space:]' < "$ETC/slack-webhook")"
+  [ -n "$url" ] || { log "(슬랙 주소가 없어 알림을 보내지 않음)"; return 0; }
+  text="$(printf '%s' "[갈래 말래] $*" | tr -d '"\\' | tr '\n\t' '  ')"
+  printf 'url = "%s"\n' "$url" | curl -fsS -m 10 -o /dev/null -K - \
+    -H 'Content-Type: application/json' --data "{\"text\":\"$text\"}" \
+    || log "(슬랙 전송 실패)"
+  return 0
+}
+
+lock() {
+  exec 9> /run/galle-ctl.lock
+  flock -w "${1:-5}" 9 || die "다른 작업이 진행 중입니다. 잠시 뒤 다시 하세요."
+}
+
+in_freeze() {
+  local today; today="$(TZ=Asia/Seoul date +%Y%m%d)"
+  [ "$today" -ge "$FREEZE_FROM" ] && [ "$today" -le "$FREEZE_TO" ]
+}
+
+# 버전 기록은 파일 하나에 한 줄: "<커밋 7자리> <이미지 주소>". current, prev, pending 과
+# 바꾸는 동안만 있는 switching(원래 버전)이 있다. Docker 로 옮기기 전의 앱은 "jar jar" 로 적는다
+record() { cat "$STATE/$1" 2>/dev/null; }
+put() { echo "$2" > "$STATE/$1.new" && [ -s "$STATE/$1.new" ] && mv -f "$STATE/$1.new" "$STATE/$1"; }
+name_of() { local v; v="$(record "$1")"; echo "${v%% *}"; }
+
+# ── 백업 ────────────────────────────────────────────────────────────────
+latest_backup() { ls -1 "$BACKUPS"/galle-*.sql.gz 2>/dev/null | tail -n 1; }
+
+backup() {
+  local out tmp last
+  out="$BACKUPS/galle-$(TZ=Asia/Seoul date +%Y%m%d-%H%M%S).sql.gz"
+  tmp="$out.part"
+  mysqldump --single-transaction --quick --routines --triggers --no-tablespaces "$DB" | gzip > "$tmp" \
+    || { rm -f "$tmp"; return 1; }
+  # 중간에 끊긴 덤프에는 마지막 줄이 없다
+  last="$(gunzip -c "$tmp" | tail -n 1)"
+  [[ "$last" == "-- Dump completed"* ]] || { rm -f "$tmp"; return 1; }
+  mv "$tmp" "$out" || return 1
+  # 7일치 보관. 새 백업이 성공했을 때만 옛것을 지운다
+  find "$BACKUPS" -name 'galle-*.sql.gz' -mmin +10020 -delete
+  log "백업 완료: $out ($(du -h "$out" | cut -f1))"
+}
+
+# ── 익명 여행 삭제 ─────────────────────────────────────────────
+TARGETS="FROM throw_session s
+  WHERE s.user_id IS NULL AND s.created_at < NOW() - INTERVAL 1 MONTH
+    AND NOT EXISTS (SELECT 1 FROM saved_place p WHERE p.throw_session_id = s.id)"
+
+cleanup_count() { mysql -N -B "$1" -e "SELECT COUNT(*) $TARGETS"; }
+
+# 지운 여행 수를 출력한다. 회차와 여행을 한 트랜잭션으로 지워 하나라도 실패하면 모두 되돌린다
+cleanup() {
+  mysql -N -B "$1" <<SQL
+CREATE TEMPORARY TABLE doomed (id BIGINT PRIMARY KEY);
+START TRANSACTION;
+INSERT INTO doomed SELECT s.id $TARGETS FOR UPDATE;
+DELETE r FROM throw_round r JOIN doomed d ON d.id = r.throw_session_id;
+DELETE s FROM throw_session s JOIN doomed d ON d.id = s.id;
+SELECT ROW_COUNT();
+COMMIT;
+SQL
+}
+
+# 최신 백업을 임시 DB 에 복원해 백업과 삭제 SQL 을 함께 확인한다. 운영 DB 는 읽기만 한다
+verify() {
+  local file t a b q users saved left orphan
+  rm -f "$STATE/verified"   # 이번에 실패하면 예전 통과 기록도 쓰지 않는다
+  file="$(latest_backup)"
+  [ -n "$file" ] || die "백업이 없습니다. 먼저 sudo galle-ctl backup"
+  [ -z "$(mysql -N -B -e "SHOW DATABASES LIKE '$TEST_DB'")" ] \
+    || die "임시 DB $TEST_DB 가 이미 있습니다. 확인 뒤 지우고 다시 하세요."
+  mysql -e "CREATE DATABASE $TEST_DB" || die "임시 DB 를 만들지 못했습니다."
+  trap 'mysql -e "DROP DATABASE IF EXISTS $TEST_DB"' EXIT
+  gunzip -c "$file" | mysql "$TEST_DB" || die "복원 실패: $file"
+
+  log "복원 확인: $file"
+  for t in $(mysql -N -B "$DB" -e "SHOW TABLES"); do
+    a="$(mysql -N -B "$DB" -e "SELECT COUNT(*) FROM \`$t\`")"
+    b="$(mysql -N -B "$TEST_DB" -e "SELECT COUNT(*) FROM \`$t\`")" || die "$t 테이블이 백업에 없습니다."
+    printf '  %-16s 운영 %6s행  백업 %6s행\n' "$t" "$a" "$b"
+  done
+  echo "  (백업 뒤에 쓰인 만큼은 달라도 정상)"
+
+  # 임시 DB 의 모든 여행을 두 달 전 것으로 바꾸고 익명 여행만 사라지는지 본다.
+  # 확인할 것이 비어 있지 않도록 익명 여행 하나를 회차와 함께 넣는다
+  mysql "$TEST_DB" <<'SQL' || die "시험 데이터를 넣지 못했습니다."
+UPDATE throw_session SET created_at = NOW() - INTERVAL 2 MONTH;
+CREATE TEMPORARY TABLE one AS SELECT * FROM throw_session LIMIT 1;
+UPDATE one SET id = (SELECT MAX(id) + 1 FROM throw_session), user_id = NULL;
+INSERT INTO throw_session SELECT * FROM one;
+CREATE TEMPORARY TABLE oner AS SELECT * FROM throw_round LIMIT 1;
+UPDATE oner SET id = (SELECT MAX(id) + 1 FROM throw_round), throw_session_id = (SELECT id FROM one);
+INSERT INTO throw_round SELECT * FROM oner;
+SQL
+  q="SELECT COUNT(*) FROM throw_session WHERE user_id IS NOT NULL"
+  users="$(mysql -N -B "$TEST_DB" -e "$q")"
+  saved="$(mysql -N -B "$TEST_DB" -e "SELECT COUNT(*) FROM saved_place")"
+  t="$(cleanup_count "$TEST_DB")"
+  [ "${t:-0}" -ge 1 ] || die "시험할 익명 여행이 없습니다. 사이트에서 로그인하지 않고 한 번 던진 뒤 backup 부터 다시 하세요."
+  a="$(cleanup "$TEST_DB")" || die "삭제 SQL 실패"
+  left="$(cleanup_count "$TEST_DB")"
+  orphan="$(mysql -N -B "$TEST_DB" -e "SELECT COUNT(*) FROM throw_round r LEFT JOIN throw_session s ON s.id = r.throw_session_id WHERE s.id IS NULL")"
+  log "삭제 확인(임시 DB): 익명 여행 ${a}건 삭제, 남은 대상 ${left}건, 주인 없는 회차 ${orphan}건"
+  [ "$a" = "$t" ] && [ "$left" = 0 ] && [ "$orphan" = 0 ] \
+    && [ "$users" = "$(mysql -N -B "$TEST_DB" -e "$q")" ] \
+    && [ "$saved" = "$(mysql -N -B "$TEST_DB" -e "SELECT COUNT(*) FROM saved_place")" ] \
+    || die "삭제 결과가 예상과 다릅니다. 삭제 예약을 켜지 마세요."
+  touch "$STATE/verified"
+  log "통과: 회원 여행 ${users}건과 저장한 장소 ${saved}건은 그대로입니다."
+}
+
+# ── 배포와 롤백 ─────────────────────────────────────────────────────────
+restarts() {
+  if [ "$(docker inspect -f '{{.State.Status}}' galle 2>/dev/null)" ]; then docker inspect -f '{{.RestartCount}}' galle
+  else systemctl show -p NRestarts --value galle; fi
+}
+
+health() {
+  local deadline=$((SECONDS + HEALTH_SECONDS)) code
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    # 뜨다가 죽기를 반복하면 끝까지 기다리지 않는다
+    [ "$(restarts)" -ge 2 ] && { log "앱이 기동 중 반복해서 종료됨"; return 1; }
+    if curl -fsS -m 5 "$BASE/app" 2>/dev/null | grep '<div id="root"' > /dev/null \
+      && curl -fsS -m 5 -o /dev/null "$BASE/api/region/list?keyword=%EC%A2%85%EB%A1%9C" 2>/dev/null; then
+      code="$(curl -s -m 5 -o /dev/null -w '%{http_code}' "$BASE/v3/api-docs")"
+      [ "$code" != 200 ] && return 0
+      log "API 문서가 열려 있음"; return 1
+    fi
+    sleep 2
+  done
+  log "${HEALTH_SECONDS}초 안에 정상 응답이 없음"
+  return 1
+}
+
+# 지금 앱을 멈추고 주어진 이미지로 띄운 뒤 상태를 확인한다. 사용법: start <이미지 주소 | jar | drill>
+# 결과: 0 정상, 1 실패, 2 옛 컨테이너를 지우지 못해 시작하지 않음
+start() {
+  local ref="$1" extra=() err
+  docker stop -t 20 galle > /dev/null 2>&1   # 처리 중인 요청을 마칠 시간을 준다
+  docker rm -f galle > /dev/null 2>&1
+  # 남아 있으면 옛 컨테이너의 응답을 새 버전의 것으로 착각한다
+  if docker container inspect galle > /dev/null 2>&1; then log "옛 컨테이너를 지우지 못함"; return 2; fi
+  if [ "$ref" = jar ]; then
+    systemctl reset-failed galle 2>/dev/null
+    systemctl enable --quiet galle; systemctl restart galle && health; return
+  fi
+  # 둘이 같은 8081 포트를 쓴다. 재부팅 때 옛 앱이 먼저 뜨지 않게 자동 시작도 끈다
+  systemctl disable --quiet --now galle 2>/dev/null
+  if [ "$ref" = drill ]; then ref="$(docker image ls -q "$IMAGE" | head -n 1)"; extra=(--entrypoint /bin/false); fi
+  # host 네트워크: nginx(127.0.0.1:8081)와 MySQL(localhost:3306) 설정을 그대로 쓴다
+  # TZ: 컨테이너는 기본이 UTC 다. 서버와 다르면 새로 쌓이는 시각이 기존 데이터와 어긋난다
+  # journald: 컨테이너를 지워도 로그가 서버에 남는다
+  err="$(docker run -d --name galle --restart unless-stopped --network host \
+    --env-file "$ENV_FILE" -e TZ="$(timedatectl show -p Timezone --value)" \
+    --memory 1g --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \
+    --log-driver journald "${extra[@]}" "$ref" 2>&1 > /dev/null)" \
+    || {
+      # env 파일의 줄이 잘못되면 docker 가 그 내용을 오류에 적는다. 화면은 공개 Actions 로그로 가므로 서버에만 남긴다
+      echo "$err" > "$STATE/docker-error.log"
+      log "컨테이너를 띄우지 못함. 서버의 $STATE/docker-error.log 확인"; return 1
+    }
+  health
+}
+
+# 앞선 배포나 롤백이 도중에 끊겼으면(재부팅, 시간 초과) 원래 버전으로 되돌린다
+recover() {
+  local old; old="$(record switching)"
+  [ -n "$old" ] || return 0
+  if start "${old#* }"; then rm -f "$STATE/switching"; notify "앞 작업이 도중에 끊겨 원래 버전(${old%% *})으로 되돌림"
+  else notify "긴급: 끊긴 작업을 되돌렸지만 앱이 응답하지 않음. 서버에서 sudo galle-ctl status 확인"; return 1; fi
+}
+
+# 버전을 바꾸고 상태를 확인한다. 실패하면 원래 버전으로 되돌린다. 사용법: switch "<버전> <이미지>" <이름>
+# 결과: 0 성공, 1 바꾸기 전에 중단(앱은 그대로), 3 실패해서 되돌림, 4 되돌리기도 실패
+switch() {
+  local new="$1" what="$2" old started since rc
+  since="$(date +%s)"; old="$(record current)"
+  [ -n "$old" ] || { notify "$what 중단: 지금 버전의 기록이 없어 되돌릴 곳을 모름"; return 1; }
+  # 성공한 뒤에는 이름만 바꾸면 되도록 기록을 미리 써 둔다. 디스크가 가득 찼으면 여기서 멈춘다
+  # 같은 버전을 다시 올린 것이면 진짜 이전 버전을 롤백 대상으로 남긴다
+  put next.current "$new" \
+    && put next.prev "$([ "${new%% *}" = "${old%% *}" ] && [ -f "$STATE/prev" ] && record prev || echo "$old")" \
+    && put switching "$old" \
+    || { rm -f "$STATE/switching"; notify "$what 중단: 기록을 쓰지 못함(디스크 확인)"; return 1; }
+  started=$SECONDS
+  start "${new#* }"; rc=$?
+  if [ "$rc" = 0 ]; then
+    mv -f "$STATE/next.prev" "$STATE/prev"; mv -f "$STATE/next.current" "$STATE/current"; rm -f "$STATE/switching"
+    notify "$what 완료: ${new%% *} (이전 ${old%% *}, 재시작부터 정상 응답까지 $((SECONDS - started))초)"
+    return 0
+  fi
+  if [ "$rc" = 2 ] && docker start galle > /dev/null 2>&1 && health; then
+    rm -f "$STATE/switching"
+    notify "$what 중단: 옛 컨테이너를 지우지 못해 ${old%% *} 을 계속 씀"
+    return 1
+  fi
+  journalctl CONTAINER_NAME=galle --since "@$since" -n 200 -o cat --no-pager > "$STATE/last-failure.log" 2>&1
+  if start "${old#* }"; then
+    rm -f "$STATE/switching"
+    notify "$what 실패, 자동 복구 성공: ${new%% *} 대신 ${old%% *} 로 되돌림 (끊긴 시간 $((SECONDS - started))초)"
+    return 3
+  fi
+  notify "긴급: $what 실패, 복구도 실패. 사이트가 멈춰 있을 수 있음. 서버에서 sudo galle-ctl status 확인"
+  return 4
+}
+
+# 지금 버전과 직전 버전이 아닌 이미지를 지운다. 하나에 수백 MB 라 쌓이면 디스크가 찬다
+prune() {
+  local id keep
+  keep="$(for v in current prev pending; do v="$(record $v)"; docker image inspect -f '{{.Id}}' "${v#* }" 2>/dev/null; done)"
+  for id in $(docker image ls -q --no-trunc "$IMAGE" | sort -u); do
+    grep -q "$id" <<< "$keep" || docker image rm -f "$id" > /dev/null
+  done
+}
+
+deploy() {
+  local rc new; new="$(record pending)"
+  docker image inspect "${new#* }" > /dev/null 2>&1 || docker pull -q "${new#* }" > /dev/null \
+    || { notify "배포 중단: 이미지를 받지 못함"; return 1; }
+  switch "$new" "배포"; rc=$?
+  # 바꾸기 전에 중단된 것은 남겨 두고 다음에 다시 시도한다
+  [ "$rc" = 1 ] || rm -f "$STATE/pending"
+  prune
+  return "$rc"
+}
+
+rollback() {
+  lock 5
+  # 끊긴 작업이 남아 있으면 그것을 되돌리는 것이 곧 롤백이다
+  [ ! -f "$STATE/switching" ] || { recover; return; }
+  [ -f "$STATE/prev" ] || die "되돌릴 이전 버전이 없습니다."
+  switch "$(record prev)" "롤백"
+}
+
+# env 파일은 컨테이너를 만들 때만 읽는다. docker restart 로는 바뀐 값이 들어가지 않아 새로 만든다
+restart() {
+  local cur rc
+  lock 5
+  recover || return 1
+  cur="$(record current)"
+  [ -n "$cur" ] || die "지금 버전의 기록이 없습니다."
+  put switching "$cur" || die "기록을 쓰지 못했습니다. 디스크를 확인하세요."
+  start "${cur#* }"; rc=$?
+  rm -f "$STATE/switching"
+  [ "$rc" = 0 ] || { notify "긴급: 재시작한 앱이 정상 응답하지 않음. 서버에서 sudo galle-ctl status 확인"; return 1; }
+  log "재시작 완료: ${cur%% *}"
+}
+
+# GitHub 가 만든 이미지를 미리 받아 두고 다음 배포 대상으로 적는다. 우리 저장소의 이미지만 받는다
+stage() {
+  local version="$1" ref="$IMAGE@sha256:$2"
+  lock 900
+  [ "$(df --output=avail -k /var/lib/docker | tail -n 1)" -gt 2000000 ] || die "디스크 여유가 2GB 보다 적어 받지 않습니다."
+  docker pull -q "$ref" > /dev/null || die "이미지를 받지 못했습니다. ghcr.io 패키지가 공개(public)인지 확인하세요."
+  put pending "$version $ref" || die "기록을 쓰지 못했습니다."
+  prune
+  log "배포 대기: $version"
+}
+
+deploy_now() {
+  lock 5
+  recover || return 1
+  in_freeze && die "재심사 기간($FREEZE_FROM ~ $FREEZE_TO)에는 04:00 예약 배포만 합니다."
+  [ -f "$STATE/pending" ] || die "대기 중인 버전이 없습니다."
+  backup || { notify "배포 중단: DB 백업 실패"; return 1; }
+  deploy
+}
+
+cancel() {
+  lock 5
+  [ -f "$STATE/pending" ] || { log "대기 중인 버전이 없습니다."; return 0; }
+  notify "배포 취소: $(name_of pending)"
+  rm -f "$STATE/pending"
+}
+
+nightly() {
+  local msg="" n
+  finished=0   # EXIT 때도 읽으므로 local 로 두지 않는다
+  trap '[ "$finished" = 1 ] || notify "예약 작업이 예상하지 못한 곳에서 멈춤. 서버 로그 확인"' EXIT
+  lock 60
+  recover || { finished=1; return 1; }
+  if ! backup; then
+    notify "새벽 작업 중단: DB 백업 실패. 삭제와 배포를 하지 않음"; finished=1; return 1
+  fi
+  msg="백업 완료"
+  if [ -f "$STATE/cleanup-enabled" ]; then
+    if ! n="$(cleanup "$DB")"; then
+      notify "새벽 작업 중단: 익명 여행 삭제 실패(되돌려짐). 배포하지 않음"; finished=1; return 1
+    fi
+    msg="$msg, 익명 여행 ${n}건 삭제"
+  fi
+  if [ ! -f "$STATE/pending" ]; then
+    notify "$msg, 배포 없음"; finished=1; return 0
+  fi
+  if in_freeze && [ ! -f "$STATE/drill-passed" ]; then
+    notify "$msg. 자동 롤백을 확인한 기록이 없어 재심사 기간 배포를 건너뜀"; finished=1; return 1
+  fi
+  notify "$msg, 배포 시작"
+  deploy; n=$?
+  finished=1
+  return "$n"
+}
+
+# 뜨자마자 죽는 컨테이너를 일부러 배포해 자동 복구를 확인한다
+drill() {
+  local rc
+  lock 5
+  recover || return 1
+  in_freeze && die "재심사 기간에는 롤백 연습을 하지 않습니다."
+  rm -f "$STATE/drill-passed"   # 이번에 실패하면 예전 통과 기록도 쓰지 않는다
+  [[ "$(record current)" != *" jar" ]] || die "첫 Docker 배포를 마친 뒤에 하세요."
+  health || die "지금 앱이 정상이 아닙니다. 연습하지 않습니다."
+  switch "고장난-버전 drill" "연습용 배포"; rc=$?
+  # 되돌리는 과정을 실제로 지났을 때만 통과다
+  [ "$rc" = 3 ] || die "롤백 연습 실패. 재심사 기간에 배포하지 마세요."
+  touch "$STATE/drill-passed"
+  log "통과: 고장 난 버전을 버리고 원래 버전으로 돌아왔습니다."
+}
+
+# ── 비밀값을 env 파일로 옮기기 ─────────────────────────────────
+# 원래 yml 은 그대로 둔다. 값은 화면에 찍지 않는다
+make_env() {
+  [ -f "$YML" ] || die "$YML 이 없습니다."
+  [ ! -e "$ENV_FILE" ] || die "$ENV_FILE 이 이미 있습니다."
+  python3 - "$YML" "$ENV_FILE" <<'PY' || die "env 파일을 만들지 못했습니다."
+import os, sys, yaml
+src, dst = sys.argv[1:]
+try:
+    with open(src, encoding="utf-8") as f:
+        conf = yaml.safe_load(f)
+except yaml.YAMLError:   # 오류 문구에 파일 내용이 섞여 나온다
+    sys.exit("yml 문법이 잘못돼 읽지 못했습니다.")
+names = {
+    "DB_URL": "spring.datasource.url",
+    "DB_USERNAME": "spring.datasource.username",
+    "DB_PASSWORD": "spring.datasource.password",
+    "JWT_SECRET": "external.jwt.tokenSecretKey",
+    "TOURAPI_SERVICE_KEY": "external.tourapi.service-key",
+    "KAKAO_REST_API_KEY": "external.kakao.rest-api-key",
+}
+lines = []
+for name, path in names.items():
+    value = conf
+    for key in path.split("."):
+        value = value.get(key) if isinstance(value, dict) else None
+    # 따옴표 없이 쓴 숫자는 앞자리 0 등이 달라질 수 있어 옮기지 않는다
+    if not isinstance(value, str) or not value or "\n" in value:
+        sys.exit(f"{path} 값이 없거나 문자열이 아닙니다. yml 에서 큰따옴표로 감싼 뒤 다시 하세요.")
+    # docker --env-file 은 따옴표와 역슬래시까지 값으로 읽는다. 아무것도 덧붙이지 않는다
+    lines.append(f"{name}={value}\n")
+fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as f:
+    f.writelines(lines)
+print("옮긴 이름:", ", ".join(names))
+PY
+  log "만듦: $ENV_FILE (root 만 읽기)"
+}
+
+status() {
+  echo "앱          : $([[ "$(record current)" == *" jar" ]] && echo "jar(systemd) $(systemctl is-active galle)" || echo "Docker $(docker inspect -f '{{.State.Status}}' galle 2>/dev/null || echo 없음)")  /app $(curl -s -m 5 -o /dev/null -w '%{http_code}' "$BASE/app")"
+  echo "지금 버전   : $(name_of current)"
+  echo "이전 버전   : $([ -f "$STATE/prev" ] && name_of prev || echo 없음)"
+  echo "대기 중     : $([ -f "$STATE/pending" ] && name_of pending || echo 없음)"
+  [ ! -f "$STATE/switching" ] || echo "주의        : 끊긴 작업이 있음. sudo galle-ctl rollback 으로 되돌리세요"
+  echo "마지막 백업 : $(latest_backup | xargs -r basename)"
+  echo "삭제 예약   : $([ -f "$STATE/cleanup-enabled" ] && echo 켜짐 || echo 꺼짐)"
+  echo "롤백 연습   : $([ -f "$STATE/drill-passed" ] && echo 통과 || echo '아직 안 함')"
+  echo "새벽 예약   : $(systemctl is-active galle-nightly.timer)"
+  echo "디스크      : $(df -h / | awk 'NR==2{print $4" 남음"}')"
+}
+
+# 앱을 재시작하는 명령은 모두 이것으로 돌린다. SSH 연결이 끊겨도 중간에 죽지 않게 systemd 작업으로 돌리고, 끝나면 기록을 보여 준다
+detached() {
+  local unit="galle-job-$$" rc
+  systemd-run --quiet --wait --collect --unit="$unit" "$0" run "$1"; rc=$?
+  journalctl --sync 2>/dev/null
+  journalctl -u "$unit" -o cat --no-pager | grep '^\['
+  return "$rc"
+}
+
+# GitHub 배포 키로 들어온 요청. 여기 있는 것만 할 수 있다
+remote() {
+  case "$#:${1:-}" in
+    3:stage)
+      [[ "$2" =~ ^[0-9a-f]{40}$ && "$3" =~ ^[0-9a-f]{64}$ ]] || die "잘못된 요청"
+      stage "${2:0:7}" "$3" ;;
+    1:deploy-now|1:rollback) detached "$1" ;;
+    1:cancel) cancel ;;
+    1:status) status ;;
+    *) die "허용하지 않은 명령" ;;
+  esac
+}
+
+usage() {
+  cat <<'U'
+사용법: sudo galle-ctl <명령>
+  status         지금 상태
+  backup         지금 DB 백업
+  verify         최신 백업을 임시 DB 에 복원해 백업과 삭제 SQL 확인
+  deploy-now     대기 중인 버전을 지금 배포 (재심사 기간에는 거절)
+  rollback       직전 버전으로 되돌리기
+  restart        지금 버전을 다시 띄우기. env 파일을 고친 뒤에도 쓴다
+  cancel         대기 중인 버전 취소
+  drill          일부러 고장 난 버전으로 자동 복구 연습 (잠깐 접속 끊김)
+  make-env       application.yml 의 비밀값을 env 파일로 옮기기
+  cleanup-count  지금 지워질 익명 여행 수 (조회만)
+  cleanup-on     익명 여행 삭제 예약 켜기
+  cleanup-off    끄기
+  test-notify    슬랙 알림 시험
+U
+}
+
+[ "$(id -u)" = 0 ] || die "sudo 를 붙여 실행하세요."
+cmd="${1:-}"; shift || true
+case "$cmd" in
+  status) status ;;
+  backup) lock 60; backup || die "백업 실패" ;;
+  verify) lock 60; verify ;;
+  deploy-now|rollback|drill|restart) detached "$cmd" ;;
+  cancel) cancel ;;
+  make-env) make_env ;;
+  cleanup-count) echo "지금 지워질 익명 여행: $(cleanup_count "$DB")건" ;;
+  cleanup-on)
+    [ -f "$STATE/verified" ] || die "먼저 sudo galle-ctl verify 를 통과해야 합니다."
+    touch "$STATE/cleanup-enabled"; log "켬. 지금 기준 대상: $(cleanup_count "$DB")건" ;;
+  cleanup-off) rm -f "$STATE/cleanup-enabled"; log "끔" ;;
+  test-notify) notify "알림 시험" ;;
+  nightly) nightly ;;
+  recover) lock 60; recover ;;   # 부팅할 때 galle-recover.service 가 부른다
+  remote) remote "$@" ;;
+  run)   # detached 가 부른다
+    case "${1:-}" in
+      deploy-now) deploy_now ;; rollback) rollback ;; drill) drill ;; restart) restart ;;
+      *) usage; exit 2 ;;
+    esac ;;
+  *) usage; exit 2 ;;
+esac

@@ -1,0 +1,8 @@
+[Unit]
+Description=galle 새벽 작업 (백업, 익명 여행 삭제, 배포)
+After=mysql.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/galle-ctl nightly
+TimeoutStartSec=30min

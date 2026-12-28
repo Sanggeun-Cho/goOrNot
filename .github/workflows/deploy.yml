@@ -1,0 +1,139 @@
+name: 배포
+
+# main 에 머지되면 Docker 이미지를 만들어 ghcr.io 에 올리고 서버에 알린다. 실제 배포는 04:00 에 서버가 한다.
+# 버튼(Run workflow)은 서버에 요청만 보낸다. 할 수 있는 일은 서버의 galle-ctl remote 가 정한다.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      action:
+        description: 할 일
+        type: choice
+        default: 상태 보기
+        options: [상태 보기, 지금 배포, 배포 취소, 롤백, 다시 업로드]
+
+permissions:
+  contents: read
+
+# 한 묶음에서는 하나만 돌고, 기다리는 것은 최신 하나만 남는다.
+# 롤백이 빌드를 기다리거나 상태 보기가 업로드를 밀어내지 않도록 묶음을 나눈다.
+# 배포 취소는 업로드와 같은 묶음이다. 먼저 끝나면 뒤늦게 올라온 버전이 남는다
+concurrency:
+  group: ${{ (github.event_name == 'push' || inputs.action == '다시 업로드' || inputs.action == '배포 취소') && 'deploy-upload' || 'deploy-button' }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: build
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.action == '다시 업로드')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_DATABASE: galle_test
+          MYSQL_USER: galle
+          MYSQL_PASSWORD: ci-only
+          MYSQL_RANDOM_ROOT_PASSWORD: "yes"
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -ugalle -pci-only"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      TEST_DB_URL: jdbc:mysql://127.0.0.1:3306/galle_test?useSSL=false&allowPublicKeyRetrieval=true&characterEncoding=UTF-8&serverTimezone=Asia/Seoul
+      TEST_DB_USERNAME: galle
+      TEST_DB_PASSWORD: ci-only
+      TEST_DB_DRIVER: com.mysql.cj.jdbc.Driver
+      # 화면에 공개되는 값이라 Secret 이 아니라 Variable 이다. 빌드할 때 번들에 박힌다
+      VITE_KAKAO_JS_KEY: ${{ vars.VITE_KAKAO_JS_KEY }}
+      # 서버의 galle-ctl 에도 같은 주소가 있다
+      IMAGE: ghcr.io/sanggeun-cho/goornot
+    steps:
+      - name: 카카오 지도 키 확인
+        run: |
+          [ -n "$VITE_KAKAO_JS_KEY" ] || { echo "::error::저장소 Variable 에 VITE_KAKAO_JS_KEY 가 없습니다. 이대로 배포하면 지도가 뜨지 않습니다."; exit 1; }
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+        working-directory: frontend
+      - name: 백엔드 테스트 + 프런트 빌드 + jar
+        run: ./gradlew build --console=plain
+      - name: jar 에 지도 키가 들어갔는지 확인
+        run: |
+          mkdir -p "$RUNNER_TEMP/jar" && unzip -q build/libs/*-SNAPSHOT.jar -d "$RUNNER_TEMP/jar"
+          grep -rqF -- "$VITE_KAKAO_JS_KEY" "$RUNNER_TEMP/jar/BOOT-INF/classes/static" \
+            || { echo "::error::jar 안의 화면에 카카오 지도 키가 없습니다."; exit 1; }
+      - name: Docker 이미지로 묶기
+        run: |
+          mkdir image && cp build/libs/*-SNAPSHOT.jar image/app.jar
+          docker build -t "$IMAGE:$GITHUB_SHA" -f deploy/Dockerfile \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" image
+      - name: 배포할 이미지를 실제로 띄워 확인
+        run: bash scripts/ci/boot-check.sh "$IMAGE:$GITHUB_SHA"
+      - name: ghcr.io 에 올리기
+        id: push
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push -q "$IMAGE:$GITHUB_SHA"
+          digest="$(docker inspect -f '{{index .RepoDigests 0}}' "$IMAGE:$GITHUB_SHA")"
+          echo "digest=${digest##*@sha256:}" >> "$GITHUB_OUTPUT"
+
+  server:
+    name: server
+    needs: build
+    # 버튼으로 요청만 보낼 때는 build 를 건너뛴다
+    if: always() && github.ref == 'refs/heads/main' && contains(fromJSON('["success","skipped"]'), needs.build.result)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # 배포 키는 이 환경에만 있고, main 에서 실행된 작업만 쓸 수 있다
+    environment: production
+    steps:
+      - name: 서버에 요청
+        env:
+          ACTION: ${{ inputs.action || '다시 업로드' }}
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          HOST: ${{ secrets.DEPLOY_HOST }}
+          KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          DIGEST: ${{ needs.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [ -n "$SSH_KEY" ] && [ -n "$HOST" ] && [ -n "$KNOWN_HOSTS" ] \
+            || { echo "::error::production 환경에 DEPLOY_SSH_KEY, DEPLOY_HOST, DEPLOY_KNOWN_HOSTS 가 모두 있어야 합니다."; exit 1; }
+          umask 077
+          printf '%s\n' "$SSH_KEY" > "$RUNNER_TEMP/key"
+          printf '%s\n' "$KNOWN_HOSTS" > "$RUNNER_TEMP/known_hosts"
+          trap 'rm -f "$RUNNER_TEMP/key"' EXIT
+          ask() {
+            ssh -i "$RUNNER_TEMP/key" -o UserKnownHostsFile="$RUNNER_TEMP/known_hosts" \
+              -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=20 \
+              -o ServerAliveInterval=15 "galle-deploy@$HOST" "$@"
+          }
+          case "$ACTION" in
+            "지금 배포") ask deploy-now < /dev/null ;;
+            "배포 취소") ask cancel < /dev/null ;;
+            "롤백") ask rollback < /dev/null ;;
+            "상태 보기") ;;
+            "다시 업로드") ask stage "$GITHUB_SHA" "$DIGEST" < /dev/null ;;
+            *) echo "::error::모르는 요청: $ACTION"; exit 1 ;;
+          esac
+          ask status < /dev/null
